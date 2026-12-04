@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Muse S Athena — Multi-Sensor Stream (rev0)</title>
+  <title>Muse S Athena Stream — rev0.1</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -48,11 +48,11 @@
       margin: 0;
       font-size: 15px;
       font-weight: 700;
-      letter-spacing: 0.2px;
     }
 
     .status-line {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 8px;
       margin-top: 4px;
@@ -120,6 +120,7 @@
       margin-bottom: 8px;
       border-bottom: 1px solid var(--border);
       padding-bottom: 6px;
+      gap: 8px;
     }
 
     .section-title {
@@ -131,6 +132,7 @@
     .section-meta {
       font-size: 11px;
       color: var(--muted);
+      text-align: right;
     }
 
     .grid {
@@ -183,7 +185,7 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
       color: var(--muted);
-      max-height: 90px;
+      max-height: 150px;
       overflow-y: auto;
       white-space: pre-wrap;
       line-height: 1.4;
@@ -193,11 +195,11 @@
 <body>
   <header class="topbar">
     <div class="title-group">
-      <h1>Muse S Athena Stream — rev0</h1>
+      <h1>Muse S Athena Stream — rev0.1</h1>
       <div class="status-line">
         <span id="statusDot" class="dot"></span>
         <span id="statusText">Idle — tap Connect Muse (BLE) or Mock Stream</span>
-        <span id="pktStats"></span>
+        <span id="pktStats">· Ticks: 0</span>
       </div>
     </div>
     <div class="controls">
@@ -207,7 +209,6 @@
     </div>
   </header>
 
-  <!-- 1. EEG Channels (8 channels for Athena full preset; 4 baseline + 4 extended) -->
   <section class="section-card">
     <div class="section-header">
       <span class="section-title">EEG Channels (256 Hz, µV)</span>
@@ -216,7 +217,6 @@
     <div id="eegGrid" class="grid eeg-grid"></div>
   </section>
 
-  <!-- 2. fNIRS / Optics Channels -->
   <section class="section-card">
     <div class="section-header">
       <span class="section-title">Optics / fNIRS Channels (64 Hz, rel.)</span>
@@ -225,7 +225,6 @@
     <div id="opticsGrid" class="grid optics-grid"></div>
   </section>
 
-  <!-- 3. Accelerometer & Gyroscope -->
   <section class="section-card">
     <div class="section-header">
       <span class="section-title">Accelerometer (g) &amp; Gyroscope (°/s) (52 Hz)</span>
@@ -234,17 +233,19 @@
     <div id="motionGrid" class="grid motion-grid"></div>
   </section>
 
-  <!-- 4. Diagnostic Log -->
   <section class="section-card">
     <div class="section-header">
       <span class="section-title">Connection &amp; Decoder Log</span>
       <span class="section-meta" id="sourceBadge">Mode: none</span>
     </div>
-    <div id="logBox" class="log-box">Ready for rev0 testing on iPhone 17 Pro (Bluefy) or desktop Chromium.</div>
+    <div id="logBox" class="log-box">Ready for rev0.1 testing in Bluefy (no external CDN required).</div>
   </section>
 
-  <script type="module">
-    // Channel definitions for full multi-sensor Athena view (rev0)
+  <script>
+    const MUSE_SERVICE_UUID = "0000fe8d-0000-1000-8000-00805f9b34fb";
+    const CONTROL_CHAR_UUID = "273e0001-4c4d-454d-96be-f03bac821358";
+    const ATHENA_STREAM_CHAR_UUID = "273e0013-4c4d-454d-96be-f03bac821358";
+
     const CHANNEL_GROUPS = {
       eeg: [
         { id: "TP9", label: "TP9 (Left Temp)", unit: "µV", scale: 120, color: "#38bdf8" },
@@ -276,19 +277,19 @@
       ]
     };
 
-    const BUFFER_LEN = 256; // ~1s of EEG at 256 Hz; scrolls across canvas
+    const BUFFER_LEN = 256;
     const state = {
-      mode: null, // "ble" | "mock" | null
+      mode: null,
       buffers: {},
       latest: {},
       sampleCounter: 0,
       packetCount: 0,
+      rawSampleLogged: false,
       mockTimer: null,
       bleDevice: null,
-      webMuseModule: null
+      activeChars: []
     };
 
-    // UI elements
     const statusDot = document.getElementById("statusDot");
     const statusText = document.getElementById("statusText");
     const pktStats = document.getElementById("pktStats");
@@ -308,7 +309,6 @@
       statusText.textContent = text;
     }
 
-    // Build waveform cards & ring buffers
     function initChannels() {
       const targets = [
         { group: CHANNEL_GROUPS.eeg, containerId: "eegGrid" },
@@ -339,117 +339,174 @@
 
     function pushSample(channelId, value) {
       const buf = state.buffers[channelId];
-      if (!buf || Number.isNaN(value)) return;
-      // Shift left by 1 sample and append newest value
+      if (!buf || typeof value !== "number" || Number.isNaN(value)) return;
       buf.copyWithin(0, 1);
       buf[BUFFER_LEN - 1] = value;
       state.latest[channelId] = value;
     }
 
-    // Attempt dynamic ESM import of web-muse from esm.sh if available
-    async function loadWebMuse() {
-      if (state.webMuseModule) return state.webMuseModule;
-      const cdnUrls = [
-        "https://esm.sh/web-muse?bundle",
-        "https://cdn.jsdelivr.net/npm/web-muse/+esm"
-      ];
-      for (const url of cdnUrls) {
-        try {
-          const mod = await import(/* @vite-ignore */ url);
-          if (mod && typeof mod.connectMuse === "function") {
-            state.webMuseModule = mod;
-            log(`Loaded web-muse from ${url}`);
-            return mod;
-          }
-        } catch (err) {
-          log(`CDN attempt failed (${url}): ${err.message}`);
-        }
-      }
-      return null;
+    // Encode Muse ASCII command with length prefix byte
+    function encodeMuseCmd(cmdStr) {
+      const encoded = new TextEncoder().encode(cmdStr + "\n");
+      const out = new Uint8Array(encoded.length + 1);
+      out[0] = encoded.length;
+      out.set(encoded, 1);
+      return out;
     }
 
-    // Connect live Muse S Athena via Web Bluetooth (Bluefy / Chromium)
+    function decodeAsciiResponse(dataView) {
+      const bytes = new Uint8Array(dataView.buffer, dataView.byteOffset, dataView.byteLength);
+      const len = bytes[0] || bytes.length;
+      return new TextDecoder().decode(bytes.slice(1, 1 + len)).trim();
+    }
+
+    // Unpack 14-bit unsigned samples from little-endian byte buffer (Athena EEG scale: 1450 / 16383 uV/bit)
+    function unpack14BitSamples(bytes, startOffset, count) {
+      const out = [];
+      let bitPos = startOffset * 8;
+      for (let s = 0; s < count; s++) {
+        let val = 0;
+        for (let b = 0; b < 14; b++) {
+          const byteIdx = (bitPos + b) >> 3;
+          const bitInByte = (bitPos + b) & 7;
+          if (byteIdx < bytes.length) {
+            const bit = (bytes[byteIdx] >> bitInByte) & 1;
+            val |= (bit << b);
+          }
+        }
+        out.push((val - 8192) * (1450 / 16383));
+        bitPos += 14;
+      }
+      return out;
+    }
+
+    // Parse multiplexed Athena notifications on 273e0013
+    function handleAthenaNotification(event) {
+      const dv = event.target.value;
+      const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+      state.packetCount++;
+
+      if (!state.rawSampleLogged) {
+        state.rawSampleLogged = true;
+        const hexPreview = Array.from(bytes.slice(0, 24))
+          .map(b => b.toString(16).padStart(2, "0"))
+          .join(" ");
+        log(`First stream packet (${bytes.length}B): ${hexPreview}`);
+      }
+
+      if (bytes.length < 4) return;
+      const tag = bytes[0];
+      const baseEegIds = ["TP9", "AF7", "AF8", "TP10"];
+
+      // Tag 0x11 / 0x12 / 0x13 commonly carry EEG frames on Athena presets
+      if (tag === 0x11 || tag === 0x12 || tag === 0x13) {
+        const chCount = tag === 0x12 ? 8 : 4;
+        const payloadBytes = bytes.length - 2;
+        const total14Bit = Math.floor((payloadBytes * 8) / 14);
+        const samplesPerCh = Math.floor(total14Bit / chCount);
+        const unpacked = unpack14BitSamples(bytes, 2, samplesPerCh * chCount);
+
+        for (let s = 0; s < samplesPerCh; s++) {
+          for (let c = 0; c < chCount; c++) {
+            const chId = baseEegIds[c] || `AUX${c - 3}`;
+            pushSample(chId, unpacked[s * chCount + c]);
+          }
+        }
+      }
+    }
+
+    async function sendCmd(ctrlChar, cmd) {
+      try {
+        await ctrlChar.writeValue(encodeMuseCmd(cmd));
+        log(`Sent cmd: ${cmd}`);
+      } catch (err) {
+        log(`Cmd "${cmd}" note: ${err.message}`);
+      }
+    }
+
     async function startBle() {
       stopStreams(false);
+      state.rawSampleLogged = false;
+
       if (!navigator.bluetooth) {
         setStatus("err", "Web Bluetooth unavailable — use Bluefy on iOS or Chrome/Edge");
-        log("navigator.bluetooth is undefined in this browser context.");
+        log("navigator.bluetooth is undefined.");
         return;
       }
 
-      setStatus("live", "Requesting Muse Bluetooth device...");
-      sourceBadge.textContent = "Mode: Web Bluetooth";
-
       try {
-        const mod = await loadWebMuse();
-        if (mod && typeof mod.connectMuse === "function") {
-          const muse = await mod.connectMuse();
-          state.bleDevice = muse;
-          state.mode = "ble";
-          btnStop.disabled = false;
-          setStatus("live", `Connected: ${muse.deviceName || "Muse S Athena"}`);
-          log(`Connected via web-muse. isAthena=${Boolean(muse.isAthena)}`);
+        setStatus("live", "Scanning for Muse...");
+        sourceBadge.textContent = "Mode: Web Bluetooth (Direct GATT)";
 
-          if (typeof muse.onOptics === "function") {
-            muse.onOptics(({ names = [], channels = [] }) => {
-              state.packetCount++;
-              names.forEach((n, idx) => {
-                const samples = channels[idx];
-                if (samples && samples.length) {
-                  pushSample(n, samples[samples.length - 1]);
-                }
-              });
-            });
-          }
-
-          if (typeof muse.onMotion === "function") {
-            muse.onMotion(({ accelerometer = {}, gyroscope = {} }) => {
-              state.packetCount++;
-              if (accelerometer.x !== undefined) pushSample("ACC_X", accelerometer.x);
-              if (accelerometer.y !== undefined) pushSample("ACC_Y", accelerometer.y);
-              if (accelerometer.z !== undefined) pushSample("ACC_Z", accelerometer.z);
-              if (gyroscope.x !== undefined) pushSample("GYRO_X", gyroscope.x);
-              if (gyroscope.y !== undefined) pushSample("GYRO_Y", gyroscope.y);
-              if (gyroscope.z !== undefined) pushSample("GYRO_Z", gyroscope.z);
-            });
-          }
-
-          // Poll EEG ring buffers periodically
-          state.mockTimer = setInterval(() => {
-            if (Array.isArray(muse.eeg)) {
-              muse.eeg.forEach((bufObj, i) => {
-                const fallbackId = CHANNEL_GROUPS.eeg[i]?.id;
-                const chName = (bufObj?.electrode || fallbackId || "").toUpperCase();
-                const arr = bufObj?.samples;
-                if (arr && arr.length) {
-                  state.packetCount++;
-                  for (let k = 0; k < arr.length; k++) {
-                    pushSample(chName, arr[k]);
-                  }
-                }
-              });
-            }
-          }, 40);
-          return;
-        }
-
-        // Direct Web Bluetooth GATT fallback if CDN ESM package is unreachable
         const device = await navigator.bluetooth.requestDevice({
           filters: [{ namePrefix: "Muse" }],
-          optionalServices: ["0000fe8d-0000-1000-8000-00805f9b34fb"]
+          optionalServices: [MUSE_SERVICE_UUID]
         });
+
         state.bleDevice = device;
         state.mode = "ble";
         btnStop.disabled = false;
-        setStatus("live", `Paired: ${device.name || "Muse"} (raw GATT mode)`);
-        log(`Paired with ${device.name || device.id}. Attach custom Athena GATT parser here if CDN is offline.`);
+
+        device.addEventListener("gattserverdisconnected", () => {
+          log("BLE device disconnected.");
+          if (state.mode === "ble") {
+            setStatus("err", "Muse disconnected — tap Connect Muse (BLE) to reconnect");
+            btnStop.disabled = true;
+          }
+        });
+
+        setStatus("live", `Connecting GATT to ${device.name || "Muse"}...`);
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(MUSE_SERVICE_UUID);
+        const chars = await service.getCharacteristics();
+        log(`Connected GATT (${chars.length} characteristics found).`);
+
+        const ctrlChar = chars.find(c => c.uuid === CONTROL_CHAR_UUID) || null;
+        const streamChar = chars.find(c => c.uuid === ATHENA_STREAM_CHAR_UUID) || null;
+
+        if (ctrlChar && ctrlChar.properties.notify) {
+          await ctrlChar.startNotifications();
+          ctrlChar.addEventListener("characteristicvaluechanged", (ev) => {
+            const txt = decodeAsciiResponse(ev.target.value);
+            if (txt) log(`Muse ctrl: ${txt}`);
+          });
+          state.activeChars.push(ctrlChar);
+        }
+
+        if (streamChar && streamChar.properties.notify) {
+          await streamChar.startNotifications();
+          streamChar.addEventListener("characteristicvaluechanged", handleAthenaNotification);
+          state.activeChars.push(streamChar);
+          log(`Subscribed to Athena stream characteristic (${ATHENA_STREAM_CHAR_UUID.slice(0, 8)}).`);
+        } else {
+          // Fallback: subscribe to any notify characteristic other than control
+          for (const c of chars) {
+            if (c.uuid !== CONTROL_CHAR_UUID && c.properties.notify) {
+              await c.startNotifications();
+              c.addEventListener("characteristicvaluechanged", handleAthenaNotification);
+              state.activeChars.push(c);
+              log(`Subscribed to notify char ${c.uuid.slice(0, 8)}.`);
+            }
+          }
+        }
+
+        if (ctrlChar) {
+          await sendCmd(ctrlChar, "v4");
+          await sendCmd(ctrlChar, "s");
+          await sendCmd(ctrlChar, "h");
+          await sendCmd(ctrlChar, "p1034");
+          await sendCmd(ctrlChar, "dc001");
+          await sendCmd(ctrlChar, "dc001");
+          await sendCmd(ctrlChar, "L1");
+        }
+
+        setStatus("live", `Streaming: ${device.name || "Muse S Athena"}`);
       } catch (err) {
         setStatus("err", `BLE error: ${err.message}`);
-        log(`BLE connection error: ${err.message}`);
+        log(`BLE error: ${err.message}`);
       }
     }
 
-    // Built-in simulated multi-sensor stream (no headband required)
     function startMock() {
       stopStreams(false);
       state.mode = "mock";
@@ -457,11 +514,10 @@
       btnStop.disabled = false;
       setStatus("mock", "Running simulated Muse S Athena multi-sensor stream");
       sourceBadge.textContent = "Mode: Mock / Simulated";
-      log("Started simulated EEG (256 Hz tick), fNIRS optics, and 3-axis motion stream.");
+      log("Started simulated multi-sensor stream.");
 
-      const stepMs = 40; // ~25 Hz UI/sample tick
+      const stepMs = 40;
       state.mockTimer = setInterval(() => {
-        // Push ~10 EEG samples per 40ms tick to mimic 256 Hz cadence
         for (let s = 0; s < 10; s++) {
           const t = state.sampleCounter++ / 256;
           const alphaWave = Math.sin(2 * Math.PI * 10 * t) * 28;
@@ -480,12 +536,10 @@
         }
 
         const tSec = state.sampleCounter / 256;
-        // Simulated fNIRS / optics slow hemodynamic fluctuations
         CHANNEL_GROUPS.optics.forEach((ch, i) => {
           pushSample(ch.id, Math.sin(2 * Math.PI * 0.25 * tSec + i * 0.5) * 0.45 + (Math.random() - 0.5) * 0.08);
         });
 
-        // Simulated accelerometer (~1g gravity vector) & gyroscope
         pushSample("ACC_X", Math.sin(tSec * 1.3) * 0.08 + (Math.random() - 0.5) * 0.02);
         pushSample("ACC_Y", Math.cos(tSec * 0.9) * 0.08 + (Math.random() - 0.5) * 0.02);
         pushSample("ACC_Z", 0.98 + Math.sin(tSec * 0.7) * 0.04);
@@ -497,11 +551,18 @@
       }, stepMs);
     }
 
-    function stopStreams(updateUi = true) {
+    async function stopStreams(updateUi = true) {
       if (state.mockTimer) {
         clearInterval(state.mockTimer);
         state.mockTimer = null;
       }
+      for (const ch of state.activeChars) {
+        try {
+          await ch.stopNotifications();
+        } catch (_) {}
+      }
+      state.activeChars = [];
+
       if (state.bleDevice && state.bleDevice.gatt && state.bleDevice.gatt.connected) {
         try {
           state.bleDevice.gatt.disconnect();
@@ -519,7 +580,6 @@
       }
     }
 
-    // Render all channel waveforms and numeric readouts
     function renderLoop() {
       const allChannels = [
         ...CHANNEL_GROUPS.eeg,
@@ -550,8 +610,6 @@
         const buf = state.buffers[ch.id];
 
         ctx.clearRect(0, 0, w, h);
-
-        // Zero baseline
         ctx.strokeStyle = "#1e293b";
         ctx.lineWidth = 1;
         ctx.beginPath();
@@ -559,7 +617,6 @@
         ctx.lineTo(w, midY);
         ctx.stroke();
 
-        // Waveform polyline
         ctx.strokeStyle = ch.color;
         ctx.lineWidth = Math.max(1.2, dpr * 1.1);
         ctx.beginPath();
