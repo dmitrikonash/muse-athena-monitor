@@ -1,0 +1,593 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Muse S Athena — Multi-Sensor Stream (rev0)</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --border: #243044;
+      --text: #e6edf7;
+      --muted: #8fa1bc;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      margin: 0;
+      padding: 10px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+    }
+
+    header.topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+
+    .title-group h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+    }
+
+    .status-line {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 4px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--muted);
+      display: inline-block;
+    }
+    .dot.live { background: var(--ok); }
+    .dot.mock { background: var(--warn); }
+    .dot.err { background: var(--err); }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    button {
+      border: 1px solid var(--border);
+      background: #1b2536;
+      color: var(--text);
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    button.primary {
+      background: var(--accent);
+      color: #051018;
+      border-color: var(--accent);
+    }
+
+    button.active-mock {
+      background: #3b2b0d;
+      border-color: var(--warn);
+      color: #fde68a;
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .section-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+
+    .section-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 6px;
+    }
+
+    .section-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--accent);
+    }
+
+    .section-meta {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    @media (min-width: 760px) {
+      .grid.eeg-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      .grid.optics-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      .grid.motion-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+
+    .channel-box {
+      background: #0d131d;
+      border: 1px solid #1d283a;
+      border-radius: 8px;
+      padding: 6px;
+    }
+
+    .channel-top {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      margin-bottom: 4px;
+      gap: 4px;
+    }
+
+    .ch-name {
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .ch-val {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    canvas.wave {
+      width: 100%;
+      height: 54px;
+      display: block;
+      border-radius: 4px;
+      background: #080c12;
+    }
+
+    .log-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      max-height: 90px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      line-height: 1.4;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-group">
+      <h1>Muse S Athena Stream — rev0</h1>
+      <div class="status-line">
+        <span id="statusDot" class="dot"></span>
+        <span id="statusText">Idle — tap Connect Muse (BLE) or Mock Stream</span>
+        <span id="pktStats"></span>
+      </div>
+    </div>
+    <div class="controls">
+      <button id="btnBle" class="primary">Connect Muse (BLE)</button>
+      <button id="btnMock">Mock Stream</button>
+      <button id="btnStop" disabled>Stop</button>
+    </div>
+  </header>
+
+  <!-- 1. EEG Channels (8 channels for Athena full preset; 4 baseline + 4 extended) -->
+  <section class="section-card">
+    <div class="section-header">
+      <span class="section-title">EEG Channels (256 Hz, µV)</span>
+      <span class="section-meta">TP9 · AF7 · AF8 · TP10 · AUX1–AUX4</span>
+    </div>
+    <div id="eegGrid" class="grid eeg-grid"></div>
+  </section>
+
+  <!-- 2. fNIRS / Optics Channels -->
+  <section class="section-card">
+    <div class="section-header">
+      <span class="section-title">Optics / fNIRS Channels (64 Hz, rel.)</span>
+      <span class="section-meta">Left/Right · 730 nm &amp; 850 nm</span>
+    </div>
+    <div id="opticsGrid" class="grid optics-grid"></div>
+  </section>
+
+  <!-- 3. Accelerometer & Gyroscope -->
+  <section class="section-card">
+    <div class="section-header">
+      <span class="section-title">Accelerometer (g) &amp; Gyroscope (°/s) (52 Hz)</span>
+      <span class="section-meta">3-Axis Motion Streams</span>
+    </div>
+    <div id="motionGrid" class="grid motion-grid"></div>
+  </section>
+
+  <!-- 4. Diagnostic Log -->
+  <section class="section-card">
+    <div class="section-header">
+      <span class="section-title">Connection &amp; Decoder Log</span>
+      <span class="section-meta" id="sourceBadge">Mode: none</span>
+    </div>
+    <div id="logBox" class="log-box">Ready for rev0 testing on iPhone 17 Pro (Bluefy) or desktop Chromium.</div>
+  </section>
+
+  <script type="module">
+    // Channel definitions for full multi-sensor Athena view (rev0)
+    const CHANNEL_GROUPS = {
+      eeg: [
+        { id: "TP9", label: "TP9 (Left Temp)", unit: "µV", scale: 120, color: "#38bdf8" },
+        { id: "AF7", label: "AF7 (Left Front)", unit: "µV", scale: 120, color: "#22c55e" },
+        { id: "AF8", label: "AF8 (Right Front)", unit: "µV", scale: 120, color: "#a78bfa" },
+        { id: "TP10", label: "TP10 (Right Temp)", unit: "µV", scale: 120, color: "#f472b6" },
+        { id: "AUX1", label: "AUX1 / CH5", unit: "µV", scale: 120, color: "#34d399" },
+        { id: "AUX2", label: "AUX2 / CH6", unit: "µV", scale: 120, color: "#fbbf24" },
+        { id: "AUX3", label: "AUX3 / CH7", unit: "µV", scale: 120, color: "#60a5fa" },
+        { id: "AUX4", label: "AUX4 / CH8", unit: "µV", scale: 120, color: "#fb7185" }
+      ],
+      optics: [
+        { id: "LI_730", label: "LI 730nm", unit: "au", scale: 1.0, color: "#2dd4bf" },
+        { id: "RI_730", label: "RI 730nm", unit: "au", scale: 1.0, color: "#38bdf8" },
+        { id: "LI_850", label: "LI 850nm", unit: "au", scale: 1.0, color: "#c084fc" },
+        { id: "RI_850", label: "RI 850nm", unit: "au", scale: 1.0, color: "#f59e0b" },
+        { id: "LO_730", label: "LO 730nm", unit: "au", scale: 1.0, color: "#4ade80" },
+        { id: "RO_730", label: "RO 730nm", unit: "au", scale: 1.0, color: "#f472b6" },
+        { id: "LO_850", label: "LO 850nm", unit: "au", scale: 1.0, color: "#60a5fa" },
+        { id: "RO_850", label: "RO 850nm", unit: "au", scale: 1.0, color: "#fb923c" }
+      ],
+      motion: [
+        { id: "ACC_X", label: "ACC X", unit: "g", scale: 2.0, color: "#38bdf8" },
+        { id: "ACC_Y", label: "ACC Y", unit: "g", scale: 2.0, color: "#22c55e" },
+        { id: "ACC_Z", label: "ACC Z", unit: "g", scale: 2.0, color: "#a78bfa" },
+        { id: "GYRO_X", label: "GYRO X", unit: "°/s", scale: 120, color: "#f59e0b" },
+        { id: "GYRO_Y", label: "GYRO Y", unit: "°/s", scale: 120, color: "#f472b6" },
+        { id: "GYRO_Z", label: "GYRO Z", unit: "°/s", scale: 120, color: "#2dd4bf" }
+      ]
+    };
+
+    const BUFFER_LEN = 256; // ~1s of EEG at 256 Hz; scrolls across canvas
+    const state = {
+      mode: null, // "ble" | "mock" | null
+      buffers: {},
+      latest: {},
+      sampleCounter: 0,
+      packetCount: 0,
+      mockTimer: null,
+      bleDevice: null,
+      webMuseModule: null
+    };
+
+    // UI elements
+    const statusDot = document.getElementById("statusDot");
+    const statusText = document.getElementById("statusText");
+    const pktStats = document.getElementById("pktStats");
+    const sourceBadge = document.getElementById("sourceBadge");
+    const logBox = document.getElementById("logBox");
+    const btnBle = document.getElementById("btnBle");
+    const btnMock = document.getElementById("btnMock");
+    const btnStop = document.getElementById("btnStop");
+
+    function log(msg) {
+      const time = new Date().toLocaleTimeString();
+      logBox.textContent = `[${time}] ${msg}\n` + logBox.textContent;
+    }
+
+    function setStatus(kind, text) {
+      statusDot.className = "dot" + (kind ? ` ${kind}` : "");
+      statusText.textContent = text;
+    }
+
+    // Build waveform cards & ring buffers
+    function initChannels() {
+      const targets = [
+        { group: CHANNEL_GROUPS.eeg, containerId: "eegGrid" },
+        { group: CHANNEL_GROUPS.optics, containerId: "opticsGrid" },
+        { group: CHANNEL_GROUPS.motion, containerId: "motionGrid" }
+      ];
+
+      for (const { group, containerId } of targets) {
+        const container = document.getElementById(containerId);
+        container.innerHTML = "";
+        for (const ch of group) {
+          state.buffers[ch.id] = new Float32Array(BUFFER_LEN);
+          state.latest[ch.id] = 0;
+
+          const card = document.createElement("div");
+          card.className = "channel-box";
+          card.innerHTML = `
+            <div class="channel-top">
+              <span class="ch-name">${ch.label}</span>
+              <span id="val-${ch.id}" class="ch-val">0.0 ${ch.unit}</span>
+            </div>
+            <canvas id="cvs-${ch.id}" class="wave"></canvas>
+          `;
+          container.appendChild(card);
+        }
+      }
+    }
+
+    function pushSample(channelId, value) {
+      const buf = state.buffers[channelId];
+      if (!buf || Number.isNaN(value)) return;
+      // Shift left by 1 sample and append newest value
+      buf.copyWithin(0, 1);
+      buf[BUFFER_LEN - 1] = value;
+      state.latest[channelId] = value;
+    }
+
+    // Attempt dynamic ESM import of web-muse from esm.sh if available
+    async function loadWebMuse() {
+      if (state.webMuseModule) return state.webMuseModule;
+      const cdnUrls = [
+        "https://esm.sh/web-muse?bundle",
+        "https://cdn.jsdelivr.net/npm/web-muse/+esm"
+      ];
+      for (const url of cdnUrls) {
+        try {
+          const mod = await import(/* @vite-ignore */ url);
+          if (mod && typeof mod.connectMuse === "function") {
+            state.webMuseModule = mod;
+            log(`Loaded web-muse from ${url}`);
+            return mod;
+          }
+        } catch (err) {
+          log(`CDN attempt failed (${url}): ${err.message}`);
+        }
+      }
+      return null;
+    }
+
+    // Connect live Muse S Athena via Web Bluetooth (Bluefy / Chromium)
+    async function startBle() {
+      stopStreams(false);
+      if (!navigator.bluetooth) {
+        setStatus("err", "Web Bluetooth unavailable — use Bluefy on iOS or Chrome/Edge");
+        log("navigator.bluetooth is undefined in this browser context.");
+        return;
+      }
+
+      setStatus("live", "Requesting Muse Bluetooth device...");
+      sourceBadge.textContent = "Mode: Web Bluetooth";
+
+      try {
+        const mod = await loadWebMuse();
+        if (mod && typeof mod.connectMuse === "function") {
+          const muse = await mod.connectMuse();
+          state.bleDevice = muse;
+          state.mode = "ble";
+          btnStop.disabled = false;
+          setStatus("live", `Connected: ${muse.deviceName || "Muse S Athena"}`);
+          log(`Connected via web-muse. isAthena=${Boolean(muse.isAthena)}`);
+
+          if (typeof muse.onOptics === "function") {
+            muse.onOptics(({ names = [], channels = [] }) => {
+              state.packetCount++;
+              names.forEach((n, idx) => {
+                const samples = channels[idx];
+                if (samples && samples.length) {
+                  pushSample(n, samples[samples.length - 1]);
+                }
+              });
+            });
+          }
+
+          if (typeof muse.onMotion === "function") {
+            muse.onMotion(({ accelerometer = {}, gyroscope = {} }) => {
+              state.packetCount++;
+              if (accelerometer.x !== undefined) pushSample("ACC_X", accelerometer.x);
+              if (accelerometer.y !== undefined) pushSample("ACC_Y", accelerometer.y);
+              if (accelerometer.z !== undefined) pushSample("ACC_Z", accelerometer.z);
+              if (gyroscope.x !== undefined) pushSample("GYRO_X", gyroscope.x);
+              if (gyroscope.y !== undefined) pushSample("GYRO_Y", gyroscope.y);
+              if (gyroscope.z !== undefined) pushSample("GYRO_Z", gyroscope.z);
+            });
+          }
+
+          // Poll EEG ring buffers periodically
+          state.mockTimer = setInterval(() => {
+            if (Array.isArray(muse.eeg)) {
+              muse.eeg.forEach((bufObj, i) => {
+                const fallbackId = CHANNEL_GROUPS.eeg[i]?.id;
+                const chName = (bufObj?.electrode || fallbackId || "").toUpperCase();
+                const arr = bufObj?.samples;
+                if (arr && arr.length) {
+                  state.packetCount++;
+                  for (let k = 0; k < arr.length; k++) {
+                    pushSample(chName, arr[k]);
+                  }
+                }
+              });
+            }
+          }, 40);
+          return;
+        }
+
+        // Direct Web Bluetooth GATT fallback if CDN ESM package is unreachable
+        const device = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: "Muse" }],
+          optionalServices: ["0000fe8d-0000-1000-8000-00805f9b34fb"]
+        });
+        state.bleDevice = device;
+        state.mode = "ble";
+        btnStop.disabled = false;
+        setStatus("live", `Paired: ${device.name || "Muse"} (raw GATT mode)`);
+        log(`Paired with ${device.name || device.id}. Attach custom Athena GATT parser here if CDN is offline.`);
+      } catch (err) {
+        setStatus("err", `BLE error: ${err.message}`);
+        log(`BLE connection error: ${err.message}`);
+      }
+    }
+
+    // Built-in simulated multi-sensor stream (no headband required)
+    function startMock() {
+      stopStreams(false);
+      state.mode = "mock";
+      btnMock.classList.add("active-mock");
+      btnStop.disabled = false;
+      setStatus("mock", "Running simulated Muse S Athena multi-sensor stream");
+      sourceBadge.textContent = "Mode: Mock / Simulated";
+      log("Started simulated EEG (256 Hz tick), fNIRS optics, and 3-axis motion stream.");
+
+      const stepMs = 40; // ~25 Hz UI/sample tick
+      state.mockTimer = setInterval(() => {
+        // Push ~10 EEG samples per 40ms tick to mimic 256 Hz cadence
+        for (let s = 0; s < 10; s++) {
+          const t = state.sampleCounter++ / 256;
+          const alphaWave = Math.sin(2 * Math.PI * 10 * t) * 28;
+          const thetaWave = Math.sin(2 * Math.PI * 6 * t) * 18;
+          const noise = () => (Math.random() - 0.5) * 16;
+
+          pushSample("TP9", alphaWave * 1.2 + thetaWave * 0.5 + noise());
+          pushSample("AF7", thetaWave * 1.1 + alphaWave * 0.4 + noise());
+          pushSample("AF8", thetaWave * 1.0 + alphaWave * 0.4 + noise());
+          pushSample("TP10", alphaWave * 1.15 + thetaWave * 0.5 + noise());
+
+          for (let idx = 4; idx < CHANNEL_GROUPS.eeg.length; idx++) {
+            const id = CHANNEL_GROUPS.eeg[idx].id;
+            pushSample(id, Math.sin(2 * Math.PI * (8 + idx) * t) * 15 + noise());
+          }
+        }
+
+        const tSec = state.sampleCounter / 256;
+        // Simulated fNIRS / optics slow hemodynamic fluctuations
+        CHANNEL_GROUPS.optics.forEach((ch, i) => {
+          pushSample(ch.id, Math.sin(2 * Math.PI * 0.25 * tSec + i * 0.5) * 0.45 + (Math.random() - 0.5) * 0.08);
+        });
+
+        // Simulated accelerometer (~1g gravity vector) & gyroscope
+        pushSample("ACC_X", Math.sin(tSec * 1.3) * 0.08 + (Math.random() - 0.5) * 0.02);
+        pushSample("ACC_Y", Math.cos(tSec * 0.9) * 0.08 + (Math.random() - 0.5) * 0.02);
+        pushSample("ACC_Z", 0.98 + Math.sin(tSec * 0.7) * 0.04);
+        pushSample("GYRO_X", Math.sin(tSec * 1.7) * 12);
+        pushSample("GYRO_Y", Math.cos(tSec * 1.2) * 10);
+        pushSample("GYRO_Z", Math.sin(tSec * 0.6) * 8);
+
+        state.packetCount++;
+      }, stepMs);
+    }
+
+    function stopStreams(updateUi = true) {
+      if (state.mockTimer) {
+        clearInterval(state.mockTimer);
+        state.mockTimer = null;
+      }
+      if (state.bleDevice && state.bleDevice.gatt && state.bleDevice.gatt.connected) {
+        try {
+          state.bleDevice.gatt.disconnect();
+        } catch (_) {}
+      }
+      state.bleDevice = null;
+      state.mode = null;
+      btnMock.classList.remove("active-mock");
+      btnStop.disabled = true;
+
+      if (updateUi) {
+        setStatus("", "Stopped — tap Connect Muse (BLE) or Mock Stream");
+        sourceBadge.textContent = "Mode: stopped";
+        log("Stream stopped.");
+      }
+    }
+
+    // Render all channel waveforms and numeric readouts
+    function renderLoop() {
+      const allChannels = [
+        ...CHANNEL_GROUPS.eeg,
+        ...CHANNEL_GROUPS.optics,
+        ...CHANNEL_GROUPS.motion
+      ];
+
+      for (const ch of allChannels) {
+        const canvas = document.getElementById(`cvs-${ch.id}`);
+        const valEl = document.getElementById(`val-${ch.id}`);
+        if (!canvas || !valEl) continue;
+
+        const dpr = window.devicePixelRatio || 1;
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const targetW = Math.round(rect.width * dpr);
+          const targetH = Math.round(rect.height * dpr);
+          if (canvas.width !== targetW || canvas.height !== targetH) {
+            canvas.width = targetW;
+            canvas.height = targetH;
+          }
+        }
+
+        const ctx = canvas.getContext("2d");
+        const w = canvas.width;
+        const h = canvas.height;
+        const midY = h / 2;
+        const buf = state.buffers[ch.id];
+
+        ctx.clearRect(0, 0, w, h);
+
+        // Zero baseline
+        ctx.strokeStyle = "#1e293b";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, midY);
+        ctx.lineTo(w, midY);
+        ctx.stroke();
+
+        // Waveform polyline
+        ctx.strokeStyle = ch.color;
+        ctx.lineWidth = Math.max(1.2, dpr * 1.1);
+        ctx.beginPath();
+
+        for (let i = 0; i < BUFFER_LEN; i++) {
+          const x = (i / (BUFFER_LEN - 1)) * w;
+          const norm = Math.max(-1, Math.min(1, buf[i] / ch.scale));
+          const y = midY - norm * (h * 0.44);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+
+        const latestVal = state.latest[ch.id] ?? 0;
+        const decimals = ch.unit === "au" || ch.unit === "g" ? 2 : 1;
+        valEl.textContent = `${latestVal.toFixed(decimals)} ${ch.unit}`;
+      }
+
+      pktStats.textContent = `· Ticks: ${state.packetCount}`;
+      requestAnimationFrame(renderLoop);
+    }
+
+    btnBle.addEventListener("click", startBle);
+    btnMock.addEventListener("click", startMock);
+    btnStop.addEventListener("click", () => stopStreams(true));
+
+    initChannels();
+    requestAnimationFrame(renderLoop);
+  </script>
+</body>
+</html>
