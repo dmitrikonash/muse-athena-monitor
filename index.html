@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Muse S Athena Stream — rev0.3</title>
+  <title>Muse S Athena Stream — rev0.4</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -207,7 +207,7 @@
 <body>
   <header class="topbar">
     <div class="title-group">
-      <h1>Muse S Athena Stream — rev0.3</h1>
+      <h1>Muse S Athena Stream — rev0.4</h1>
       <div class="status-line">
         <span id="statusDot" class="dot"></span>
         <span id="statusText">Idle — tap Connect Muse (BLE) or Mock Stream</span>
@@ -250,24 +250,29 @@
       <span class="section-title">Connection &amp; Decoder Log</span>
       <span class="section-meta" id="sourceBadge">Mode: none</span>
     </div>
-    <div id="inspectorBox" class="inspector-bar">Char stats: none yet | Latest frame: none</div>
-    <div id="logBox" class="log-box">Ready for rev0.3 testing on firmware 3.1.29 in Bluefy.</div>
+    <div id="inspectorBox" class="inspector-bar">Decoded: EEG:0 | OPT:0 | IMU:0 | Tags: none</div>
+    <div id="logBox" class="log-box">Ready for rev0.4 Athena multiplexed frame decoding in Bluefy.</div>
   </section>
 
   <script>
     const MUSE_SERVICE_UUID = "0000fe8d-0000-1000-8000-00805f9b34fb";
     const CONTROL_CHAR_UUID = "273e0001-4c4d-454d-96be-f03bac821358";
+    const ATHENA_STREAM_CHAR_UUID = "273e0013-4c4d-454d-96be-f03bac821358";
+
+    const EEG_SCALE = 1450 / 16383;
+    const ACC_SCALE = 0.0000610352;
+    const GYRO_SCALE = -0.0074768;
 
     const CHANNEL_GROUPS = {
       eeg: [
-        { id: "TP9", label: "TP9 (Left Temp)", unit: "µV", scale: 120, color: "#38bdf8" },
-        { id: "AF7", label: "AF7 (Left Front)", unit: "µV", scale: 120, color: "#22c55e" },
-        { id: "AF8", label: "AF8 (Right Front)", unit: "µV", scale: 120, color: "#a78bfa" },
-        { id: "TP10", label: "TP10 (Right Temp)", unit: "µV", scale: 120, color: "#f472b6" },
-        { id: "AUX1", label: "AUX1 / CH5", unit: "µV", scale: 120, color: "#34d399" },
-        { id: "AUX2", label: "AUX2 / CH6", unit: "µV", scale: 120, color: "#fbbf24" },
-        { id: "AUX3", label: "AUX3 / CH7", unit: "µV", scale: 120, color: "#60a5fa" },
-        { id: "AUX4", label: "AUX4 / CH8", unit: "µV", scale: 120, color: "#fb7185" }
+        { id: "TP9", label: "TP9 (Left Temp)", unit: "µV", scale: 150, color: "#38bdf8" },
+        { id: "AF7", label: "AF7 (Left Front)", unit: "µV", scale: 150, color: "#22c55e" },
+        { id: "AF8", label: "AF8 (Right Front)", unit: "µV", scale: 150, color: "#a78bfa" },
+        { id: "TP10", label: "TP10 (Right Temp)", unit: "µV", scale: 150, color: "#f472b6" },
+        { id: "AUX1", label: "AUX1 / CH5", unit: "µV", scale: 150, color: "#34d399" },
+        { id: "AUX2", label: "AUX2 / CH6", unit: "µV", scale: 150, color: "#fbbf24" },
+        { id: "AUX3", label: "AUX3 / CH7", unit: "µV", scale: 150, color: "#60a5fa" },
+        { id: "AUX4", label: "AUX4 / CH8", unit: "µV", scale: 150, color: "#fb7185" }
       ],
       optics: [
         { id: "LI_730", label: "LI 730nm", unit: "au", scale: 1.0, color: "#2dd4bf" },
@@ -294,13 +299,14 @@
       mode: null,
       buffers: {},
       latest: {},
+      opticsBaseline: {},
       sampleCounter: 0,
       packetCount: 0,
       lastRateCount: 0,
       pktRate: 0,
-      charCounts: {},
-      seenSignatures: new Set(),
-      latestFrameInfo: "none",
+      decodedCounts: { eeg: 0, opt: 0, imu: 0 },
+      tagCounts: {},
+      loggedTags: new Set(),
       mockTimer: null,
       rateTimer: null,
       bleDevice: null,
@@ -379,38 +385,166 @@
       return text || new TextDecoder().decode(bytes).replace(/\0/g, "").trim();
     }
 
+    // LSB-first bit unpacker for 14-bit (EEG) and 20-bit (fNIRS Optics) Athena payloads
+    function unpackLsbBits(bytes, bitWidth, maxSamples) {
+      const totalSamples = Math.min(maxSamples, Math.floor((bytes.length * 8) / bitWidth));
+      const out = new Array(totalSamples);
+      let bitPos = 0;
+      for (let s = 0; s < totalSamples; s++) {
+        let val = 0;
+        for (let b = 0; b < bitWidth; b++) {
+          const byteIdx = (bitPos + b) >> 3;
+          const bitInByte = (bitPos + b) & 7;
+          val |= ((bytes[byteIdx] >> bitInByte) & 1) << b;
+        }
+        out[s] = val;
+        bitPos += bitWidth;
+      }
+      return out;
+    }
+
+    // Decode a single Athena subpacket payload given its tag byte
+    function decodeAthenaSubpacket(tag, payload) {
+      const tagHex = "0x" + tag.toString(16).padStart(2, "0");
+      state.tagCounts[tagHex] = (state.tagCounts[tagHex] || 0) + 1;
+
+      if (!state.loggedTags.has(tagHex) && state.loggedTags.size < 20) {
+        state.loggedTags.add(tagHex);
+        const preview = Array.from(payload.slice(0, 18))
+          .map(b => b.toString(16).padStart(2, "0"))
+          .join(" ");
+        log(`Tag ${tagHex} (${payload.length}B): ${preview}`);
+      }
+
+      // 1) EEG subpackets: 0x11 = 4ch (TP9, AF7, AF8, TP10), 0x12 = 8ch (+ AUX1..4)
+      if (tag === 0x11 || tag === 0x12) {
+        const nCh = tag === 0x12 ? 8 : 4;
+        const eegIds = ["TP9", "AF7", "AF8", "TP10", "AUX1", "AUX2", "AUX3", "AUX4"];
+        const nSamples = Math.floor((payload.length * 8) / (14 * nCh));
+        if (nSamples > 0) {
+          const rawVals = unpackLsbBits(payload, 14, nSamples * nCh);
+          for (let s = 0; s < nSamples; s++) {
+            for (let c = 0; c < nCh; c++) {
+              const uV = (rawVals[s * nCh + c] - 8192) * EEG_SCALE;
+              pushSample(eegIds[c], uV);
+            }
+          }
+          state.decodedCounts.eeg += nSamples;
+        }
+        return;
+      }
+
+      // 2) Optics / fNIRS subpackets (0x34, 0x35, 0x36): 20-bit unsigned LSB-first
+      if (tag === 0x34 || tag === 0x35 || tag === 0x36) {
+        const optIds = CHANNEL_GROUPS.optics.map(c => c.id);
+        const nCh = tag === 0x34 ? 4 : 8;
+        const nSamples = Math.floor((payload.length * 8) / (20 * nCh));
+        if (nSamples > 0) {
+          const rawVals = unpackLsbBits(payload, 20, nSamples * nCh);
+          for (let s = 0; s < nSamples; s++) {
+            for (let c = 0; c < nCh; c++) {
+              const chId = optIds[c];
+              const v = rawVals[s * nCh + c];
+              if (state.opticsBaseline[chId] === undefined) {
+                state.opticsBaseline[chId] = v || 1;
+              } else {
+                state.opticsBaseline[chId] = state.opticsBaseline[chId] * 0.995 + v * 0.005;
+              }
+              const norm = (v - state.opticsBaseline[chId]) / Math.max(1, state.opticsBaseline[chId] * 0.05);
+              pushSample(chId, norm);
+            }
+          }
+          state.decodedCounts.opt += nSamples;
+        }
+        return;
+      }
+
+      // 3) IMU Motion subpacket (0x47): 3-axis Accel + 3-axis Gyro (16-bit signed LE)
+      if (tag === 0x47 && payload.length >= 12) {
+        const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+        const nFrames = Math.floor(payload.length / 12);
+        for (let f = 0; f < nFrames; f++) {
+          const off = f * 12;
+          pushSample("ACC_X", dv.getInt16(off + 0, true) * ACC_SCALE);
+          pushSample("ACC_Y", dv.getInt16(off + 2, true) * ACC_SCALE);
+          pushSample("ACC_Z", dv.getInt16(off + 4, true) * ACC_SCALE);
+          pushSample("GYRO_X", dv.getInt16(off + 6, true) * GYRO_SCALE);
+          pushSample("GYRO_Y", dv.getInt16(off + 8, true) * GYRO_SCALE);
+          pushSample("GYRO_Z", dv.getInt16(off + 10, true) * GYRO_SCALE);
+        }
+        state.decodedCounts.imu += nFrames;
+      }
+    }
+
+    // Parse Athena outer frame on 273e0013:
+    // Byte 0 = outer packet length (e.g. 0x57 = 87), Bytes 1..13 = frame header, Byte 14+ = TAG + subpacket stream
+    function parseAthenaFrame(bytes) {
+      if (bytes.length < 16) return;
+
+      // Known Athena fixed payload sizes per subpacket tag
+      const TAG_PAYLOAD_BYTES = {
+        0x11: 28, // 4 ch * 4 samples * 14 bits = 224 bits = 28 bytes
+        0x12: 28, // 8 ch * 2 samples * 14 bits = 224 bits = 28 bytes
+        0x34: 30, // 4 ch * 3 samples * 20 bits = 240 bits = 30 bytes
+        0x35: 40, // 8 ch * 2 samples * 20 bits = 320 bits = 40 bytes
+        0x36: 60, // 8 ch * 3 samples * 20 bits = 480 bits = 60 bytes
+        0x47: 36, // 3 IMU frames * 12 bytes = 36 bytes
+        0x53: 24,
+        0x98: 20
+      };
+
+      // Walk subpackets starting at offset 14 (immediately after the 14-byte outer header)
+      let pos = 14;
+      while (pos + 2 < bytes.length) {
+        const tag = bytes[pos];
+        const expectedLen = TAG_PAYLOAD_BYTES[tag];
+
+        if (expectedLen && pos + 5 + expectedLen <= bytes.length) {
+          // Each Athena subpacket has a 1-byte tag + 4-byte subheader before payload
+          const payload = bytes.subarray(pos + 5, pos + 5 + expectedLen);
+          decodeAthenaSubpacket(tag, payload);
+          pos += 5 + expectedLen;
+        } else if (expectedLen && pos + 1 + expectedLen <= bytes.length) {
+          const payload = bytes.subarray(pos + 1, pos + 1 + expectedLen);
+          decodeAthenaSubpacket(tag, payload);
+          pos += 1 + expectedLen;
+        } else {
+          // Record unknown tag once and advance 1 byte to resync
+          const tagHex = "0x" + tag.toString(16).padStart(2, "0");
+          if (!state.loggedTags.has(tagHex) && state.loggedTags.size < 20) {
+            state.loggedTags.add(tagHex);
+            const sliceHex = Array.from(bytes.slice(pos, Math.min(bytes.length, pos + 16)))
+              .map(b => b.toString(16).padStart(2, "0"))
+              .join(" ");
+            log(`Scan @${pos} tag ${tagHex}: ${sliceHex}`);
+          }
+          pos += 1;
+        }
+      }
+    }
+
     function updateInspector() {
-      const charSummary = Object.entries(state.charCounts)
-        .map(([k, v]) => `${k.slice(0, 8)}:${v}`)
-        .join(" | ") || "none yet";
-      inspectorBox.textContent = `Chars: ${charSummary} | Latest: ${state.latestFrameInfo}`;
+      const tags = Object.entries(state.tagCounts)
+        .map(([k, v]) => `${k}:${v}`)
+        .join(" ") || "none";
+      inspectorBox.textContent =
+        `Decoded: EEG:${state.decodedCounts.eeg} | OPT:${state.decodedCounts.opt} | IMU:${state.decodedCounts.imu} | Tags: ${tags}`;
     }
 
     function handleStreamNotification(charUuid, event) {
       const dv = event.target.value;
       const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
       state.packetCount++;
-      state.charCounts[charUuid] = (state.charCounts[charUuid] || 0) + 1;
-
-      const hexPreview = Array.from(bytes.slice(0, 24))
-        .map(b => b.toString(16).padStart(2, "0"))
-        .join(" ");
-      state.latestFrameInfo = `${charUuid.slice(0, 8)} (${bytes.length}B) [${hexPreview}]`;
 
       if (charUuid === CONTROL_CHAR_UUID) {
         const ascii = decodeAsciiResponse(dv);
-        log(`Ctrl reply (${bytes.length}B): ${ascii || "(non-ASCII)"} [${hexPreview}]`);
-        updateInspector();
+        if (ascii) log(`Ctrl: ${ascii}`);
         return;
       }
 
-      const sig = `${charUuid.slice(0, 8)}:${bytes[0] ?? 0}:${bytes.length}`;
-      if (!state.seenSignatures.has(sig) && state.seenSignatures.size < 24) {
-        state.seenSignatures.add(sig);
-        log(`New frame shape ${sig}: ${hexPreview}`);
+      if (charUuid === ATHENA_STREAM_CHAR_UUID) {
+        parseAthenaFrame(bytes);
       }
-
-      updateInspector();
     }
 
     async function sendCmd(ctrlChar, cmd) {
@@ -418,37 +552,33 @@
       try {
         await ctrlChar.writeValue(payload);
         log(`Sent cmd: ${cmd}`);
-        return true;
       } catch (err) {
-        log(`Cmd "${cmd}" writeValue err: ${err.message}`);
         try {
           if (typeof ctrlChar.writeValueWithoutResponse === "function") {
             await ctrlChar.writeValueWithoutResponse(payload);
             log(`Sent cmd (no-resp): ${cmd}`);
-            return true;
           }
         } catch (err2) {
-          log(`Cmd "${cmd}" no-resp err: ${err2.message}`);
+          log(`Cmd "${cmd}" err: ${err2.message}`);
         }
-        return false;
       }
     }
 
     async function startBle() {
       stopStreams(false);
-      state.seenSignatures.clear();
-      state.charCounts = {};
-      state.latestFrameInfo = "waiting for packets...";
+      state.loggedTags.clear();
+      state.tagCounts = {};
+      state.opticsBaseline = {};
+      state.decodedCounts = { eeg: 0, opt: 0, imu: 0 };
 
       if (!navigator.bluetooth) {
         setStatus("err", "Web Bluetooth unavailable — use Bluefy on iOS or Chrome/Edge");
-        log("navigator.bluetooth is undefined.");
         return;
       }
 
       try {
         setStatus("live", "Scanning for Muse...");
-        sourceBadge.textContent = "Mode: Web Bluetooth (fw 3.1.29 probe)";
+        sourceBadge.textContent = "Mode: Web Bluetooth (Athena 273e0013)";
 
         const device = await navigator.bluetooth.requestDevice({
           filters: [{ namePrefix: "Muse" }],
@@ -471,20 +601,14 @@
         const server = await device.gatt.connect();
         const service = await server.getPrimaryService(MUSE_SERVICE_UUID);
         const chars = await service.getCharacteristics();
-        log(`Connected GATT (${chars.length} chars): ${chars.map(c => c.uuid.slice(0, 8)).join(", ")}`);
 
         const ctrlChar = chars.find(c => c.uuid.toLowerCase() === CONTROL_CHAR_UUID) || null;
 
         for (const c of chars) {
           if (c.properties && c.properties.notify) {
-            try {
-              await c.startNotifications();
-              c.addEventListener("characteristicvaluechanged", (ev) => handleStreamNotification(c.uuid.toLowerCase(), ev));
-              state.activeChars.push(c);
-              log(`Subscribed to notify char ${c.uuid.slice(0, 8)}.`);
-            } catch (subErr) {
-              log(`Notify failed on ${c.uuid.slice(0, 8)}: ${subErr.message}`);
-            }
+            await c.startNotifications();
+            c.addEventListener("characteristicvaluechanged", (ev) => handleStreamNotification(c.uuid.toLowerCase(), ev));
+            state.activeChars.push(c);
           }
         }
 
@@ -494,10 +618,12 @@
           updateInspector();
         }, 1000);
 
+        // Athena priming + full multi-sensor preset initialization sequence
         if (ctrlChar) {
-          for (const cmd of ["v4", "s", "h", "p1034", "dc001", "dc001", "L1"]) {
+          const initSeq = ["v6", "s", "h", "p21", "dc001", "L1", "h", "p1034", "dc001", "dc001", "L1"];
+          for (const cmd of initSeq) {
             await sendCmd(ctrlChar, cmd);
-            await new Promise(r => setTimeout(r, 150));
+            await new Promise(r => setTimeout(r, 120));
           }
         }
 
