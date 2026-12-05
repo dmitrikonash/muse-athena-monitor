@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Muse S Athena Stream — rev0.1</title>
+  <title>Muse S Athena Stream — rev0.2</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -185,7 +185,7 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
       color: var(--muted);
-      max-height: 150px;
+      max-height: 180px;
       overflow-y: auto;
       white-space: pre-wrap;
       line-height: 1.4;
@@ -195,7 +195,7 @@
 <body>
   <header class="topbar">
     <div class="title-group">
-      <h1>Muse S Athena Stream — rev0.1</h1>
+      <h1>Muse S Athena Stream — rev0.2</h1>
       <div class="status-line">
         <span id="statusDot" class="dot"></span>
         <span id="statusText">Idle — tap Connect Muse (BLE) or Mock Stream</span>
@@ -238,7 +238,7 @@
       <span class="section-title">Connection &amp; Decoder Log</span>
       <span class="section-meta" id="sourceBadge">Mode: none</span>
     </div>
-    <div id="logBox" class="log-box">Ready for rev0.1 testing in Bluefy (no external CDN required).</div>
+    <div id="logBox" class="log-box">Ready for rev0.2 testing in Bluefy.</div>
   </section>
 
   <script>
@@ -284,7 +284,7 @@
       latest: {},
       sampleCounter: 0,
       packetCount: 0,
-      rawSampleLogged: false,
+      seenTags: new Set(),
       mockTimer: null,
       bleDevice: null,
       activeChars: []
@@ -345,7 +345,6 @@
       state.latest[channelId] = value;
     }
 
-    // Encode Muse ASCII command with length prefix byte
     function encodeMuseCmd(cmdStr) {
       const encoded = new TextEncoder().encode(cmdStr + "\n");
       const out = new Uint8Array(encoded.length + 1);
@@ -360,7 +359,6 @@
       return new TextDecoder().decode(bytes.slice(1, 1 + len)).trim();
     }
 
-    // Unpack 14-bit unsigned samples from little-endian byte buffer (Athena EEG scale: 1450 / 16383 uV/bit)
     function unpack14BitSamples(bytes, startOffset, count) {
       const out = [];
       let bitPos = startOffset * 8;
@@ -380,25 +378,29 @@
       return out;
     }
 
-    // Parse multiplexed Athena notifications on 273e0013
-    function handleAthenaNotification(event) {
+    function handleStreamNotification(charUuid, event) {
       const dv = event.target.value;
       const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
       state.packetCount++;
 
-      if (!state.rawSampleLogged) {
-        state.rawSampleLogged = true;
-        const hexPreview = Array.from(bytes.slice(0, 24))
-          .map(b => b.toString(16).padStart(2, "0"))
-          .join(" ");
-        log(`First stream packet (${bytes.length}B): ${hexPreview}`);
+      if (charUuid === CONTROL_CHAR_UUID) {
+        const ascii = decodeAsciiResponse(dv);
+        const hex = Array.from(bytes.slice(0, 16)).map(b => b.toString(16).padStart(2, "0")).join(" ");
+        log(`Ctrl reply (${bytes.length}B): "${ascii}" [${hex}]`);
+        return;
       }
 
-      if (bytes.length < 4) return;
+      if (bytes.length === 0) return;
       const tag = bytes[0];
-      const baseEegIds = ["TP9", "AF7", "AF8", "TP10"];
+      if (!state.seenTags.has(tag) && state.seenTags.size < 16) {
+        state.seenTags.add(tag);
+        const hexPreview = Array.from(bytes.slice(0, 20))
+          .map(b => b.toString(16).padStart(2, "0"))
+          .join(" ");
+        log(`Char ${charUuid.slice(0, 8)} tag 0x${tag.toString(16).padStart(2, "0")} (${bytes.length}B): ${hexPreview}`);
+      }
 
-      // Tag 0x11 / 0x12 / 0x13 commonly carry EEG frames on Athena presets
+      const baseEegIds = ["TP9", "AF7", "AF8", "TP10"];
       if (tag === 0x11 || tag === 0x12 || tag === 0x13) {
         const chCount = tag === 0x12 ? 8 : 4;
         const payloadBytes = bytes.length - 2;
@@ -416,17 +418,31 @@
     }
 
     async function sendCmd(ctrlChar, cmd) {
+      const payload = encodeMuseCmd(cmd);
       try {
-        await ctrlChar.writeValue(encodeMuseCmd(cmd));
-        log(`Sent cmd: ${cmd}`);
+        if (typeof ctrlChar.writeValue === "function") {
+          await ctrlChar.writeValue(payload);
+          log(`Sent cmd (writeValue): ${cmd}`);
+          return;
+        }
       } catch (err) {
-        log(`Cmd "${cmd}" note: ${err.message}`);
+        log(`writeValue failed for "${cmd}": ${err.message}`);
+      }
+
+      try {
+        if (typeof ctrlChar.writeValueWithoutResponse === "function") {
+          await ctrlChar.writeValueWithoutResponse(payload);
+          log(`Sent cmd (no-resp): ${cmd}`);
+          return;
+        }
+      } catch (err2) {
+        log(`writeValueWithoutResponse failed for "${cmd}": ${err2.message}`);
       }
     }
 
     async function startBle() {
       stopStreams(false);
-      state.rawSampleLogged = false;
+      state.seenTags.clear();
 
       if (!navigator.bluetooth) {
         setStatus("err", "Web Bluetooth unavailable — use Bluefy on iOS or Chrome/Edge");
@@ -459,45 +475,31 @@
         const server = await device.gatt.connect();
         const service = await server.getPrimaryService(MUSE_SERVICE_UUID);
         const chars = await service.getCharacteristics();
-        log(`Connected GATT (${chars.length} characteristics found).`);
+        log(`Connected GATT (${chars.length} chars): ${chars.map(c => c.uuid.slice(0, 8)).join(", ")}`);
 
-        const ctrlChar = chars.find(c => c.uuid === CONTROL_CHAR_UUID) || null;
-        const streamChar = chars.find(c => c.uuid === ATHENA_STREAM_CHAR_UUID) || null;
+        const ctrlChar = chars.find(c => c.uuid.toLowerCase() === CONTROL_CHAR_UUID) || null;
+        log(`Control char 273e0001 found: ${Boolean(ctrlChar)}`);
 
-        if (ctrlChar && ctrlChar.properties.notify) {
-          await ctrlChar.startNotifications();
-          ctrlChar.addEventListener("characteristicvaluechanged", (ev) => {
-            const txt = decodeAsciiResponse(ev.target.value);
-            if (txt) log(`Muse ctrl: ${txt}`);
-          });
-          state.activeChars.push(ctrlChar);
-        }
-
-        if (streamChar && streamChar.properties.notify) {
-          await streamChar.startNotifications();
-          streamChar.addEventListener("characteristicvaluechanged", handleAthenaNotification);
-          state.activeChars.push(streamChar);
-          log(`Subscribed to Athena stream characteristic (${ATHENA_STREAM_CHAR_UUID.slice(0, 8)}).`);
-        } else {
-          // Fallback: subscribe to any notify characteristic other than control
-          for (const c of chars) {
-            if (c.uuid !== CONTROL_CHAR_UUID && c.properties.notify) {
+        for (const c of chars) {
+          if (c.properties && c.properties.notify) {
+            try {
               await c.startNotifications();
-              c.addEventListener("characteristicvaluechanged", handleAthenaNotification);
+              c.addEventListener("characteristicvaluechanged", (ev) => handleStreamNotification(c.uuid.toLowerCase(), ev));
               state.activeChars.push(c);
               log(`Subscribed to notify char ${c.uuid.slice(0, 8)}.`);
+            } catch (subErr) {
+              log(`Notify failed on ${c.uuid.slice(0, 8)}: ${subErr.message}`);
             }
           }
         }
 
         if (ctrlChar) {
-          await sendCmd(ctrlChar, "v4");
-          await sendCmd(ctrlChar, "s");
-          await sendCmd(ctrlChar, "h");
-          await sendCmd(ctrlChar, "p1034");
-          await sendCmd(ctrlChar, "dc001");
-          await sendCmd(ctrlChar, "dc001");
-          await sendCmd(ctrlChar, "L1");
+          for (const cmd of ["v4", "s", "h", "p1034", "dc001", "dc001", "L1"]) {
+            await sendCmd(ctrlChar, cmd);
+            await new Promise(r => setTimeout(r, 120));
+          }
+        } else {
+          log("No control characteristic 273e0001 found on primary service.");
         }
 
         setStatus("live", `Streaming: ${device.name || "Muse S Athena"}`);
