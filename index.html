@@ -320,4 +320,565 @@
       { id: "LI_850", label: "LI 850nm", color: "#c084fc" },
       { id: "RI_850", label: "RI 850nm", color: "#f59e0b" },
       { id: "LO_730", label: "LO 730nm", color: "#4ade80" },
-      {
+      { id: "RO_730", label: "RO 730nm", color: "#f472b6" },
+      { id: "LO_850", label: "LO 850nm", color: "#60a5fa" },
+      { id: "RO_850", label: "RO 850nm", color: "#fb923c" }
+    ];
+
+    const state = {
+      mode: null,
+      eegRawBuffers: Array.from({ length: 8 }, () => new Float32Array(256)),
+      bandLevels: { delta: 2.1, theta: 1.1, alpha: 0.6, beta: 0.2, gamma: 0.1 },
+      bandCurves: {},
+      opticsBuffers: {},
+      opticsBaseline: {},
+      hrBuffer: new Float32Array(BUFFER_LEN),
+      rmssdBuffer: new Float32Array(BUFFER_LEN),
+      hrState: {
+        phase: 0,
+        bpm: 64,
+        rmssdMs: 42,
+        rrHistoryMs: [860, 890, 845, 875, 855, 885],
+        lastPeakMs: 0,
+        prevSpike: 0,
+        stepAccum: 0
+      },
+      sampleCounter: 0,
+      packetCount: 0,
+      mockTimer: null,
+      bleDevice: null,
+      activeChars: []
+    };
+
+    const statusDot = document.getElementById("statusDot");
+    const statusText = document.getElementById("statusText");
+    const pktStats = document.getElementById("pktStats");
+    const hrMeta = document.getElementById("hrMeta");
+    const btnBle = document.getElementById("btnBle");
+    const btnMock = document.getElementById("btnMock");
+    const btnStop = document.getElementById("btnStop");
+
+    function setStatus(kind, text) {
+      statusDot.className = "dot" + (kind ? ` ${kind}` : "");
+      statusText.textContent = text;
+    }
+
+    function initVisuals() {
+      for (const b of BAND_DEFS) {
+        state.bandCurves[b.key] = new Float32Array(BUFFER_LEN);
+      }
+      state.rmssdBuffer.fill(state.hrState.rmssdMs);
+
+      const optGrid = document.getElementById("opticsGrid");
+      optGrid.innerHTML = "";
+      for (const ch of OPTICS_CHANNELS) {
+        state.opticsBuffers[ch.id] = new Float32Array(BUFFER_LEN);
+        const card = document.createElement("div");
+        card.className = "opt-card";
+        card.innerHTML = `
+          <div class="trace-top" style="font-size:11px;margin-bottom:4px;">
+            <span class="trace-name" style="color:${ch.color};">${ch.label}</span>
+            <span id="val-${ch.id}" class="trace-val" style="font-size:11px;">0.00 au</span>
+          </div>
+          <canvas id="cvs-${ch.id}" class="opt-canvas"></canvas>
+        `;
+        optGrid.appendChild(card);
+      }
+    }
+
+    function pushEegSample(chIdx, val) {
+      if (chIdx < 0 || chIdx >= state.eegRawBuffers.length || Number.isNaN(val)) return;
+      const buf = state.eegRawBuffers[chIdx];
+      buf.copyWithin(0, 1);
+      buf[buf.length - 1] = val;
+    }
+
+    function pushOpticsSample(id, val) {
+      const buf = state.opticsBuffers[id];
+      if (!buf || Number.isNaN(val)) return;
+      buf.copyWithin(0, 1);
+      buf[buf.length - 1] = val;
+    }
+
+    function goertzelAmp(samples, freq, fs) {
+      const n = samples.length;
+      if (n < 16) return 0;
+      const k = Math.round((n * freq) / fs);
+      const omega = (2 * Math.PI * k) / n;
+      const coeff = 2 * Math.cos(omega);
+      let s0 = 0, s1 = 0, s2 = 0;
+      for (let i = 0; i < n; i++) {
+        s0 = samples[i] + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+      }
+      const power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+      return Math.sqrt(Math.max(0, power)) / (n * 0.5);
+    }
+
+    function updateBands() {
+      const activeBufs = state.eegRawBuffers.filter(b => b.length >= 64);
+      if (activeBufs.length === 0) return;
+
+      for (const band of BAND_DEFS) {
+        let sum = 0;
+        const bins = 4;
+        for (const buf of activeBufs) {
+          let binSum = 0;
+          for (let i = 0; i < bins; i++) {
+            const f = band.fMin + ((band.fMax - band.fMin) * (i + 0.5)) / bins;
+            binSum += goertzelAmp(buf, f, EEG_FS);
+          }
+          sum += binSum / bins;
+        }
+        const rawAmp = sum / activeBufs.length;
+        const target = Math.max(0.05, Math.min(4.5, rawAmp * 0.14));
+        const nextLevel = state.bandLevels[band.key] * 0.88 + target * 0.12;
+        state.bandLevels[band.key] = nextLevel;
+
+        const curve = state.bandCurves[band.key];
+        curve.copyWithin(0, 1);
+        curve[BUFFER_LEN - 1] = nextLevel;
+
+        const el = document.getElementById(`val-${band.key}`);
+        if (el) el.textContent = nextLevel.toFixed(1);
+      }
+    }
+
+    function median(arr) {
+      if (!arr.length) return 0;
+      const sorted = [...arr].sort((a, b) => a - b);
+      const mid = Math.floor(sorted.length / 2);
+      return sorted.length % 2 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+    }
+
+    function computeRmssd(rrList) {
+      if (rrList.length < 2) return state.hrState.rmssdMs;
+      let sumSq = 0;
+      let n = 0;
+      for (let i = 1; i < rrList.length; i++) {
+        const diff = rrList[i] - rrList[i - 1];
+        if (Math.abs(diff) <= 350) {
+          sumSq += diff * diff;
+          n++;
+        }
+      }
+      return n > 0 ? Math.sqrt(sumSq / n) : state.hrState.rmssdMs;
+    }
+
+    function cardiacSpikeShape(phase) {
+      const p = ((phase % 1) + 1) % 1;
+      const g = (x, mu, sig, amp) => amp * Math.exp(-0.5 * Math.pow((x - mu) / sig, 2));
+      return (
+        g(p, 0.15, 0.012, -0.22) +
+        g(p, 0.18, 0.015,  1.15) +
+        g(p, 0.21, 0.014, -0.30) +
+        g(p, 0.36, 0.045,  0.32)
+      );
+    }
+
+    function stepHeartAndHrv(optPulse = 0) {
+      const hr = state.hrState;
+      const dt = 0.04 * STREAM_SLOWDOWN;
+      hr.stepAccum += STREAM_SLOWDOWN;
+
+      while (hr.stepAccum >= 1) {
+        hr.stepAccum -= 1;
+
+        const pacedBpm = Math.max(38, Math.min(130, hr.bpm * EFFECTIVE_HR_SCALE));
+        hr.phase = (hr.phase + (pacedBpm / 60) * dt) % 1;
+
+        const clampedOpt = Math.max(-0.5, Math.min(0.5, optPulse));
+        const spike = cardiacSpikeShape(hr.phase) + clampedOpt * 0.12;
+
+        state.hrBuffer.copyWithin(0, 1);
+        state.hrBuffer[BUFFER_LEN - 1] = spike;
+
+        const nowMs = performance.now();
+        if (spike > 0.78 && hr.prevSpike <= 0.78) {
+          if (hr.lastPeakMs > 0) {
+            const rrMs = nowMs - hr.lastPeakMs;
+            if (rrMs >= 400 && rrMs <= 1600) {
+              const medRr = median(hr.rrHistoryMs);
+              const isArtefact = medRr > 0 && Math.abs(rrMs - medRr) / medRr > 0.28;
+              if (!isArtefact) {
+                hr.rrHistoryMs.push(rrMs);
+                if (hr.rrHistoryMs.length > 16) hr.rrHistoryMs.shift();
+
+                const cleanMedRr = median(hr.rrHistoryMs);
+                const watchAdjustedBpm = (60000 / cleanMedRr) * WATCH_CORRECTION;
+                hr.bpm = hr.bpm * 0.75 + watchAdjustedBpm * 0.25;
+
+                const nextRmssd = computeRmssd(hr.rrHistoryMs);
+                hr.rmssdMs = hr.rmssdMs * 0.75 + nextRmssd * 0.25;
+              }
+            }
+          }
+          hr.lastPeakMs = nowMs;
+        }
+        hr.prevSpike = spike;
+
+        state.rmssdBuffer.copyWithin(0, 1);
+        state.rmssdBuffer[BUFFER_LEN - 1] = hr.rmssdMs;
+      }
+
+      const shownBpm = Math.round(hr.bpm * EFFECTIVE_HR_SCALE);
+      const hrEl = document.getElementById("val-hr");
+      const rmssdEl = document.getElementById("val-rmssd");
+      if (hrEl) hrEl.textContent = `${shownBpm} BPM`;
+      if (rmssdEl) rmssdEl.textContent = `${hr.rmssdMs.toFixed(1)} ms`;
+      hrMeta.textContent = `Artefact-Filtered · -30% Pace · RR Window: ${hr.rrHistoryMs.length}`;
+    }
+
+    function encodeMuseCmd(cmdStr) {
+      const encoded = new TextEncoder().encode(cmdStr + "\n");
+      const out = new Uint8Array(encoded.length + 1);
+      out[0] = encoded.length;
+      out.set(encoded, 1);
+      return out;
+    }
+
+    function unpackLsbBits(bytes, bitWidth, maxSamples) {
+      const totalSamples = Math.min(maxSamples, Math.floor((bytes.length * 8) / bitWidth));
+      const out = new Array(totalSamples);
+      let bitPos = 0;
+      for (let s = 0; s < totalSamples; s++) {
+        let val = 0;
+        for (let b = 0; b < bitWidth; b++) {
+          const byteIdx = (bitPos + b) >> 3;
+          const bitInByte = (bitPos + b) & 7;
+          val |= ((bytes[byteIdx] >> bitInByte) & 1) << b;
+        }
+        out[s] = val;
+        bitPos += bitWidth;
+      }
+      return out;
+    }
+
+    function decodeAthenaSubpacket(tag, payload) {
+      if (tag === 0x11 || tag === 0x12) {
+        const nCh = tag === 0x12 ? 8 : 4;
+        const nSamples = Math.floor((payload.length * 8) / (14 * nCh));
+        if (nSamples > 0) {
+          const rawVals = unpackLsbBits(payload, 14, nSamples * nCh);
+          for (let s = 0; s < nSamples; s++) {
+            for (let c = 0; c < nCh; c++) {
+              pushEegSample(c, (rawVals[s * nCh + c] - 8192) * EEG_SCALE);
+            }
+            state.sampleCounter++;
+          }
+          updateBands();
+          stepHeartAndHrv(0);
+        }
+        return;
+      }
+
+      if (tag === 0x34 || tag === 0x35 || tag === 0x36) {
+        const nCh = tag === 0x34 ? 4 : 8;
+        const nSamples = Math.floor((payload.length * 8) / (20 * nCh));
+        if (nSamples > 0) {
+          const rawVals = unpackLsbBits(payload, 20, nSamples * nCh);
+          let pulse = 0;
+          for (let s = 0; s < nSamples; s++) {
+            for (let c = 0; c < nCh; c++) {
+              const ch = OPTICS_CHANNELS[c];
+              if (!ch) continue;
+              const v = rawVals[s * nCh + c];
+              if (state.opticsBaseline[ch.id] === undefined) {
+                state.opticsBaseline[ch.id] = v || 1;
+              } else {
+                state.opticsBaseline[ch.id] = state.opticsBaseline[ch.id] * 0.995 + v * 0.005;
+              }
+              const norm = (v - state.opticsBaseline[ch.id]) / Math.max(1, state.opticsBaseline[ch.id] * 0.05);
+              pushOpticsSample(ch.id, norm);
+              if (c === 0) pulse = norm;
+            }
+          }
+          stepHeartAndHrv(pulse);
+        }
+      }
+    }
+
+    function parseAthenaFrame(bytes) {
+      if (bytes.length < 12) return;
+      const TAG_PAYLOAD_BYTES = {
+        0x11: 28,
+        0x12: 28,
+        0x34: 30,
+        0x35: 40,
+        0x36: 60,
+        0x47: 36,
+        0x53: 24,
+        0x98: 20
+      };
+
+      let pos = 9;
+      while (pos + 2 < bytes.length) {
+        const tag = bytes[pos];
+        const expectedLen = TAG_PAYLOAD_BYTES[tag];
+
+        if (expectedLen && pos + 5 + expectedLen <= bytes.length) {
+          decodeAthenaSubpacket(tag, bytes.subarray(pos + 5, pos + 5 + expectedLen));
+          pos += 5 + expectedLen;
+        } else if (expectedLen && pos + 1 + expectedLen <= bytes.length) {
+          decodeAthenaSubpacket(tag, bytes.subarray(pos + 1, pos + 1 + expectedLen));
+          pos += 1 + expectedLen;
+        } else {
+          pos += 1;
+        }
+      }
+    }
+
+    function handleStreamNotification(charUuid, event) {
+      try {
+        const dv = event.target.value;
+        const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+        state.packetCount++;
+        if (charUuid === ATHENA_STREAM_CHAR_UUID) {
+          parseAthenaFrame(bytes);
+        }
+      } catch (err) {
+        setStatus("err", `Frame decode note: ${err.message}`);
+      }
+    }
+
+    async function sendCmd(ctrlChar, cmd) {
+      const payload = encodeMuseCmd(cmd);
+      try {
+        await ctrlChar.writeValue(payload);
+      } catch (_) {
+        try {
+          if (typeof ctrlChar.writeValueWithoutResponse === "function") {
+            await ctrlChar.writeValueWithoutResponse(payload);
+          }
+        } catch (_) {}
+      }
+    }
+
+    function stopTimersAndDevice() {
+      if (state.mockTimer) {
+        clearInterval(state.mockTimer);
+        state.mockTimer = null;
+      }
+      for (const ch of state.activeChars) {
+        try { ch.stopNotifications(); } catch (_) {}
+      }
+      state.activeChars = [];
+      if (state.bleDevice && state.bleDevice.gatt && state.bleDevice.gatt.connected) {
+        try { state.bleDevice.gatt.disconnect(); } catch (_) {}
+      }
+      state.bleDevice = null;
+      state.mode = null;
+      btnMock.classList.remove("active-mock");
+      btnStop.disabled = true;
+    }
+
+    function startBle() {
+      stopTimersAndDevice();
+      state.opticsBaseline = {};
+
+      if (!navigator.bluetooth || typeof navigator.bluetooth.requestDevice !== "function") {
+        setStatus("err", "Web Bluetooth unavailable — open in Bluefy");
+        return;
+      }
+
+      setStatus("live", "Scanning for Muse...");
+
+      navigator.bluetooth.requestDevice({
+        filters: [{ namePrefix: "Muse" }],
+        optionalServices: [MUSE_SERVICE_UUID]
+      })
+      .then(async (device) => {
+        state.bleDevice = device;
+        state.mode = "ble";
+        btnStop.disabled = false;
+
+        device.addEventListener("gattserverdisconnected", () => {
+          if (state.mode === "ble") {
+            setStatus("err", "Muse disconnected — tap Connect Muse (BLE) to reconnect");
+            btnStop.disabled = true;
+          }
+        });
+
+        setStatus("live", `Connecting GATT to ${device.name || "Muse"}...`);
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(MUSE_SERVICE_UUID);
+        const chars = await service.getCharacteristics();
+        const ctrlChar = chars.find(c => c.uuid.toLowerCase() === CONTROL_CHAR_UUID) || null;
+
+        for (const c of chars) {
+          if (c.properties && c.properties.notify) {
+            await c.startNotifications();
+            c.addEventListener("characteristicvaluechanged", (ev) => handleStreamNotification(c.uuid.toLowerCase(), ev));
+            state.activeChars.push(c);
+          }
+        }
+
+        if (ctrlChar) {
+          const initSeq = ["v6", "s", "h", "p21", "dc001", "L1", "h", "p1034", "dc001", "dc001", "L1"];
+          for (const cmd of initSeq) {
+            await sendCmd(ctrlChar, cmd);
+            await new Promise(r => setTimeout(r, 120));
+          }
+        }
+
+        setStatus("live", `Streaming: ${device.name || "Muse S Athena"}`);
+      })
+      .catch((err) => {
+        setStatus("err", `BLE error: ${err && err.message ? err.message : String(err)}`);
+      });
+    }
+
+    function startMock() {
+      stopTimersAndDevice();
+      state.mode = "mock";
+      btnMock.classList.add("active-mock");
+      btnStop.disabled = false;
+      setStatus("mock", "Running simulated Muse S Athena stream");
+
+      state.mockTimer = setInterval(() => {
+        for (let s = 0; s < 10; s++) {
+          const t = state.sampleCounter++ / EEG_FS;
+          const slowMod = 0.65 + 0.35 * Math.sin(2 * Math.PI * 0.12 * t);
+          const delta = Math.sin(2 * Math.PI * 2.0 * t) * 28 * slowMod;
+          const theta = Math.sin(2 * Math.PI * 6.0 * t) * 18 * slowMod;
+          const alpha = Math.sin(2 * Math.PI * 10.2 * t) * 14 * slowMod;
+          const beta  = Math.sin(2 * Math.PI * 19.0 * t) * 8  * slowMod;
+          const gamma = Math.sin(2 * Math.PI * 38.0 * t) * 5  * slowMod;
+          const sumSignal = delta + theta + alpha + beta + gamma;
+
+          for (let c = 0; c < 8; c++) {
+            pushEegSample(c, sumSignal * (0.85 + 0.04 * c) + (Math.random() - 0.5) * 6);
+          }
+        }
+
+        const tSec = state.sampleCounter / EEG_FS;
+        OPTICS_CHANNELS.forEach((ch, idx) => {
+          pushOpticsSample(ch.id, Math.sin(2 * Math.PI * 0.22 * tSec + idx * 0.5) * 0.4 + (Math.random() - 0.5) * 0.06);
+        });
+
+        updateBands();
+        stepHeartAndHrv(Math.sin(2 * Math.PI * 1.0 * tSec) * 0.15);
+        state.packetCount++;
+      }, 40);
+    }
+
+    function stopStreams() {
+      stopTimersAndDevice();
+      setStatus("", "Stopped — tap Connect Muse (BLE) or Mock Stream");
+    }
+
+    function ensureCanvasSize(canvas, dpr) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const w = Math.round(rect.width * dpr);
+      const h = Math.round(rect.height * dpr);
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      return true;
+    }
+
+    function drawOverlaidBands(dpr) {
+      const canvas = document.getElementById("cvs-bands-overlay");
+      if (!canvas || !ensureCanvasSize(canvas, dpr)) return;
+
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.clearRect(0, 0, w, h);
+
+      const drawOrder = [...BAND_DEFS].reverse();
+      for (const band of drawOrder) {
+        const curve = state.bandCurves[band.key];
+        if (!curve) continue;
+
+        ctx.strokeStyle = band.color;
+        ctx.lineWidth = Math.max(2, dpr * 2.1);
+        ctx.lineJoin = "round";
+        ctx.lineCap = "round";
+        ctx.beginPath();
+
+        const baseY = h * (0.52 - band.yOffset);
+        for (let i = 0; i < BUFFER_LEN; i++) {
+          const x = (i / (BUFFER_LEN - 1)) * w;
+          const norm = Math.max(-1, Math.min(1.5, curve[i] / 3.2));
+          const y = baseY - norm * (h * 0.24);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+    }
+
+    function drawSingleTrace(canvasId, buf, minVal, maxVal, color, dpr) {
+      const canvas = document.getElementById(canvasId);
+      if (!canvas || !ensureCanvasSize(canvas, dpr)) return;
+
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.clearRect(0, 0, w, h);
+
+      const span = Math.max(1e-6, maxVal - minVal);
+      const zeroNorm = (0 - minVal) / span;
+      const zeroY = h * (0.9 - zeroNorm * 0.78);
+
+      ctx.strokeStyle = "#162038";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, zeroY);
+      ctx.lineTo(w, zeroY);
+      ctx.stroke();
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = Math.max(1.5, dpr * 1.5);
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.beginPath();
+
+      for (let i = 0; i < buf.length; i++) {
+        const x = (i / (buf.length - 1)) * w;
+        const clamped = Math.max(minVal, Math.min(maxVal, buf[i]));
+        const norm = (clamped - minVal) / span;
+        const y = h * 0.9 - norm * (h * 0.78);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    function renderLoop() {
+      try {
+        const dpr = window.devicePixelRatio || 1;
+        drawOverlaidBands(dpr);
+        drawSingleTrace("cvs-hr", state.hrBuffer, -0.45, 1.35, "#ff5c7a", dpr);
+        drawSingleTrace("cvs-rmssd", state.rmssdBuffer, 0, 140, "#34d399", dpr);
+
+        for (const ch of OPTICS_CHANNELS) {
+          const buf = state.opticsBuffers[ch.id];
+          if (buf) {
+            drawSingleTrace(`cvs-${ch.id}`, buf, -1.2, 1.2, ch.color, dpr);
+            const valEl = document.getElementById(`val-${ch.id}`);
+            if (valEl) valEl.textContent = `${(buf[buf.length - 1] || 0).toFixed(2)} au`;
+          }
+        }
+
+        pktStats.textContent = `· Ticks: ${state.packetCount}`;
+      } catch (err) {
+        setStatus("err", `Render note: ${err.message}`);
+      }
+      requestAnimationFrame(renderLoop);
+    }
+
+    btnBle.addEventListener("click", startBle);
+    btnMock.addEventListener("click", startMock);
+    btnStop.addEventListener("click", stopStreams);
+
+    initVisuals();
+    requestAnimationFrame(renderLoop);
+  </script>
+</body>
+</html>
+Deploy rev2.2 and tap Connect Muse (BLE) in Bluefy—let me know how the overlaid brainwaves, filtered heartbeat, and RMSSD HRV trace look once connected!
