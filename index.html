@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Muse S Athena Stream — rev2.1</title>
+  <title>Muse S Athena Stream — rev2.2</title>
   <style>
     :root {
       --bg: #050814;
@@ -136,14 +136,14 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
 
-    .overlay-wrap {
+    .overlay-box {
       background: #030612;
       border: 1px solid #15203a;
       border-radius: 10px;
       padding: 10px;
     }
 
-    .band-readouts {
+    .band-header-row {
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
@@ -152,16 +152,9 @@
       font-size: 14px;
       font-weight: 600;
       margin-bottom: 8px;
-      padding: 2px 4px;
     }
 
-    .band-item {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-    }
-
-    canvas.overlay-wave {
+    canvas.overlay-canvas {
       width: 100%;
       height: 220px;
       display: block;
@@ -169,14 +162,14 @@
       background: #030612;
     }
 
-    .channel-box {
+    .trace-card {
       background: #070c1a;
       border: 1px solid #17223b;
       border-radius: 8px;
       padding: 8px;
     }
 
-    .channel-top {
+    .trace-top {
       display: flex;
       justify-content: space-between;
       font-size: 12px;
@@ -184,16 +177,147 @@
       gap: 6px;
     }
 
-    .ch-name {
+    .trace-name {
       font-weight: 700;
-      color: var(--text);
     }
 
-    .ch-val {
+    .trace-val {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       color: #f8fafc;
       font-weight: 600;
       white-space: nowrap;
     }
 
-    canvas.single-wave {
+    canvas.trace-canvas {
+      width: 100%;
+      height: 76px;
+      display: block;
+      border-radius: 6px;
+      background: #030612;
+    }
+
+    .optics-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    @media (min-width: 760px) {
+      .optics-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    }
+
+    .opt-card {
+      background: #070c1a;
+      border: 1px solid #17223b;
+      border-radius: 8px;
+      padding: 6px;
+    }
+
+    canvas.opt-canvas {
+      width: 100%;
+      height: 48px;
+      display: block;
+      border-radius: 4px;
+      background: #030612;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-group">
+      <h1>Muse S Athena Stream — rev2.2</h1>
+      <div class="status-line">
+        <span id="statusDot" class="dot"></span>
+        <span id="statusText">Idle — tap Connect Muse (BLE) or Mock Stream</span>
+        <span id="pktStats">· Ticks: 0</span>
+      </div>
+    </div>
+    <div class="controls">
+      <button id="btnBle" class="primary" type="button">Connect Muse (BLE)</button>
+      <button id="btnMock" type="button">Mock Stream</button>
+      <button id="btnStop" type="button" disabled>Stop</button>
+    </div>
+  </header>
+
+  <section class="section-card">
+    <div class="section-header">
+      <span class="section-title">Brainwave Bands (δ · θ · α · β · γ Overlaid)</span>
+      <span class="section-meta">TP · AF · AUX → Spectral Bands</span>
+    </div>
+    <div class="overlay-box">
+      <div class="band-header-row">
+        <span style="color:#6c7cff;">δ: <span id="val-delta">2.1</span></span>
+        <span style="color:#9d6bff;">θ: <span id="val-theta">1.1</span></span>
+        <span style="color:#22d3ee;">α: <span id="val-alpha">0.6</span></span>
+        <span style="color:#38bdf8;">β: <span id="val-beta">0.2</span></span>
+        <span style="color:#2dd4bf;">γ: <span id="val-gamma">0.1</span></span>
+      </div>
+      <canvas id="cvs-bands-overlay" class="overlay-canvas"></canvas>
+    </div>
+  </section>
+
+  <section class="section-card">
+    <div class="section-header">
+      <span class="section-title">Heartbeat Waveform (Filtered · Watch-Calibrated · -30% Pace)</span>
+      <span class="section-meta" id="hrMeta">Artefact-Filtered · ~0.70× Pace</span>
+    </div>
+    <div class="trace-card">
+      <div class="trace-top">
+        <span class="trace-name" style="color:#ff5c7a;">Heartbeat</span>
+        <span id="val-hr" class="trace-val">-- BPM</span>
+      </div>
+      <canvas id="cvs-hr" class="trace-canvas"></canvas>
+    </div>
+  </section>
+
+  <section class="section-card">
+    <div class="section-header">
+      <span class="section-title">HRV Stream (RMSSD)</span>
+      <span class="section-meta">Successive RR Interval RMS (ms)</span>
+    </div>
+    <div class="trace-card">
+      <div class="trace-top">
+        <span class="trace-name" style="color:#34d399;">HRV (RMSSD)</span>
+        <span id="val-rmssd" class="trace-val">-- ms</span>
+      </div>
+      <canvas id="cvs-rmssd" class="trace-canvas"></canvas>
+    </div>
+  </section>
+
+  <section class="section-card">
+    <div class="section-header">
+      <span class="section-title">Optics / fNIRS Channels (rel.)</span>
+      <span class="section-meta">Left/Right · 730 nm &amp; 850 nm</span>
+    </div>
+    <div id="opticsGrid" class="optics-grid"></div>
+  </section>
+
+  <script>
+    const MUSE_SERVICE_UUID = "0000fe8d-0000-1000-8000-00805f9b34fb";
+    const CONTROL_CHAR_UUID = "273e0001-4c4d-454d-96be-f03bac821358";
+    const ATHENA_STREAM_CHAR_UUID = "273e0013-4c4d-454d-96be-f03bac821358";
+
+    const EEG_SCALE = 1450 / 16383;
+    const EEG_FS = 256;
+    const BUFFER_LEN = 220;
+
+    // ~10% high correction relative to Apple Watch + ~30% slowdown of heartbeat stream
+    const WATCH_CORRECTION = 1 / 1.10;
+    const STREAM_SLOWDOWN = 0.70;
+    const EFFECTIVE_HR_SCALE = WATCH_CORRECTION * STREAM_SLOWDOWN;
+
+    const BAND_DEFS = [
+      { key: "delta", fMin: 0.5, fMax: 4,  color: "#6c7cff", yOffset:  0.25 },
+      { key: "theta", fMin: 4,   fMax: 8,  color: "#9d6bff", yOffset:  0.13 },
+      { key: "alpha", fMin: 8,   fMax: 13, color: "#22d3ee", yOffset: -0.04 },
+      { key: "beta",  fMin: 13,  fMax: 30, color: "#38bdf8", yOffset: -0.16 },
+      { key: "gamma", fMin: 30,  fMax: 50, color: "#2dd4bf", yOffset: -0.28 }
+    ];
+
+    const OPTICS_CHANNELS = [
+      { id: "LI_730", label: "LI 730nm", color: "#2dd4bf" },
+      { id: "RI_730", label: "RI 730nm", color: "#38bdf8" },
+      { id: "LI_850", label: "LI 850nm", color: "#c084fc" },
+      { id: "RI_850", label: "RI 850nm", color: "#f59e0b" },
+      { id: "LO_730", label: "LO 730nm", color: "#4ade80" },
+      {
