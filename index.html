@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Muse S Athena Stream — rev0.2</title>
+  <title>Muse S Athena Stream — rev0.3</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -181,11 +181,23 @@
       background: #080c12;
     }
 
+    .inspector-bar {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      background: #0d131d;
+      border: 1px solid #1d283a;
+      border-radius: 8px;
+      padding: 8px;
+      margin-bottom: 8px;
+      color: #cbd5e1;
+      word-break: break-all;
+    }
+
     .log-box {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
       color: var(--muted);
-      max-height: 180px;
+      max-height: 200px;
       overflow-y: auto;
       white-space: pre-wrap;
       line-height: 1.4;
@@ -195,11 +207,11 @@
 <body>
   <header class="topbar">
     <div class="title-group">
-      <h1>Muse S Athena Stream — rev0.2</h1>
+      <h1>Muse S Athena Stream — rev0.3</h1>
       <div class="status-line">
         <span id="statusDot" class="dot"></span>
         <span id="statusText">Idle — tap Connect Muse (BLE) or Mock Stream</span>
-        <span id="pktStats">· Ticks: 0</span>
+        <span id="pktStats">· Ticks: 0 · 0 pkt/s</span>
       </div>
     </div>
     <div class="controls">
@@ -238,13 +250,13 @@
       <span class="section-title">Connection &amp; Decoder Log</span>
       <span class="section-meta" id="sourceBadge">Mode: none</span>
     </div>
-    <div id="logBox" class="log-box">Ready for rev0.2 testing in Bluefy.</div>
+    <div id="inspectorBox" class="inspector-bar">Char stats: none yet | Latest frame: none</div>
+    <div id="logBox" class="log-box">Ready for rev0.3 testing on firmware 3.1.29 in Bluefy.</div>
   </section>
 
   <script>
     const MUSE_SERVICE_UUID = "0000fe8d-0000-1000-8000-00805f9b34fb";
     const CONTROL_CHAR_UUID = "273e0001-4c4d-454d-96be-f03bac821358";
-    const ATHENA_STREAM_CHAR_UUID = "273e0013-4c4d-454d-96be-f03bac821358";
 
     const CHANNEL_GROUPS = {
       eeg: [
@@ -284,8 +296,13 @@
       latest: {},
       sampleCounter: 0,
       packetCount: 0,
-      seenTags: new Set(),
+      lastRateCount: 0,
+      pktRate: 0,
+      charCounts: {},
+      seenSignatures: new Set(),
+      latestFrameInfo: "none",
       mockTimer: null,
+      rateTimer: null,
       bleDevice: null,
       activeChars: []
     };
@@ -294,6 +311,7 @@
     const statusText = document.getElementById("statusText");
     const pktStats = document.getElementById("pktStats");
     const sourceBadge = document.getElementById("sourceBadge");
+    const inspectorBox = document.getElementById("inspectorBox");
     const logBox = document.getElementById("logBox");
     const btnBle = document.getElementById("btnBle");
     const btnMock = document.getElementById("btnMock");
@@ -356,93 +374,71 @@
     function decodeAsciiResponse(dataView) {
       const bytes = new Uint8Array(dataView.buffer, dataView.byteOffset, dataView.byteLength);
       const len = bytes[0] || bytes.length;
-      return new TextDecoder().decode(bytes.slice(1, 1 + len)).trim();
+      const rawSlice = bytes.slice(1, 1 + len);
+      const text = new TextDecoder().decode(rawSlice).trim();
+      return text || new TextDecoder().decode(bytes).replace(/\0/g, "").trim();
     }
 
-    function unpack14BitSamples(bytes, startOffset, count) {
-      const out = [];
-      let bitPos = startOffset * 8;
-      for (let s = 0; s < count; s++) {
-        let val = 0;
-        for (let b = 0; b < 14; b++) {
-          const byteIdx = (bitPos + b) >> 3;
-          const bitInByte = (bitPos + b) & 7;
-          if (byteIdx < bytes.length) {
-            const bit = (bytes[byteIdx] >> bitInByte) & 1;
-            val |= (bit << b);
-          }
-        }
-        out.push((val - 8192) * (1450 / 16383));
-        bitPos += 14;
-      }
-      return out;
+    function updateInspector() {
+      const charSummary = Object.entries(state.charCounts)
+        .map(([k, v]) => `${k.slice(0, 8)}:${v}`)
+        .join(" | ") || "none yet";
+      inspectorBox.textContent = `Chars: ${charSummary} | Latest: ${state.latestFrameInfo}`;
     }
 
     function handleStreamNotification(charUuid, event) {
       const dv = event.target.value;
       const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
       state.packetCount++;
+      state.charCounts[charUuid] = (state.charCounts[charUuid] || 0) + 1;
+
+      const hexPreview = Array.from(bytes.slice(0, 24))
+        .map(b => b.toString(16).padStart(2, "0"))
+        .join(" ");
+      state.latestFrameInfo = `${charUuid.slice(0, 8)} (${bytes.length}B) [${hexPreview}]`;
 
       if (charUuid === CONTROL_CHAR_UUID) {
         const ascii = decodeAsciiResponse(dv);
-        const hex = Array.from(bytes.slice(0, 16)).map(b => b.toString(16).padStart(2, "0")).join(" ");
-        log(`Ctrl reply (${bytes.length}B): "${ascii}" [${hex}]`);
+        log(`Ctrl reply (${bytes.length}B): ${ascii || "(non-ASCII)"} [${hexPreview}]`);
+        updateInspector();
         return;
       }
 
-      if (bytes.length === 0) return;
-      const tag = bytes[0];
-      if (!state.seenTags.has(tag) && state.seenTags.size < 16) {
-        state.seenTags.add(tag);
-        const hexPreview = Array.from(bytes.slice(0, 20))
-          .map(b => b.toString(16).padStart(2, "0"))
-          .join(" ");
-        log(`Char ${charUuid.slice(0, 8)} tag 0x${tag.toString(16).padStart(2, "0")} (${bytes.length}B): ${hexPreview}`);
+      const sig = `${charUuid.slice(0, 8)}:${bytes[0] ?? 0}:${bytes.length}`;
+      if (!state.seenSignatures.has(sig) && state.seenSignatures.size < 24) {
+        state.seenSignatures.add(sig);
+        log(`New frame shape ${sig}: ${hexPreview}`);
       }
 
-      const baseEegIds = ["TP9", "AF7", "AF8", "TP10"];
-      if (tag === 0x11 || tag === 0x12 || tag === 0x13) {
-        const chCount = tag === 0x12 ? 8 : 4;
-        const payloadBytes = bytes.length - 2;
-        const total14Bit = Math.floor((payloadBytes * 8) / 14);
-        const samplesPerCh = Math.floor(total14Bit / chCount);
-        const unpacked = unpack14BitSamples(bytes, 2, samplesPerCh * chCount);
-
-        for (let s = 0; s < samplesPerCh; s++) {
-          for (let c = 0; c < chCount; c++) {
-            const chId = baseEegIds[c] || `AUX${c - 3}`;
-            pushSample(chId, unpacked[s * chCount + c]);
-          }
-        }
-      }
+      updateInspector();
     }
 
     async function sendCmd(ctrlChar, cmd) {
       const payload = encodeMuseCmd(cmd);
       try {
-        if (typeof ctrlChar.writeValue === "function") {
-          await ctrlChar.writeValue(payload);
-          log(`Sent cmd (writeValue): ${cmd}`);
-          return;
-        }
+        await ctrlChar.writeValue(payload);
+        log(`Sent cmd: ${cmd}`);
+        return true;
       } catch (err) {
-        log(`writeValue failed for "${cmd}": ${err.message}`);
-      }
-
-      try {
-        if (typeof ctrlChar.writeValueWithoutResponse === "function") {
-          await ctrlChar.writeValueWithoutResponse(payload);
-          log(`Sent cmd (no-resp): ${cmd}`);
-          return;
+        log(`Cmd "${cmd}" writeValue err: ${err.message}`);
+        try {
+          if (typeof ctrlChar.writeValueWithoutResponse === "function") {
+            await ctrlChar.writeValueWithoutResponse(payload);
+            log(`Sent cmd (no-resp): ${cmd}`);
+            return true;
+          }
+        } catch (err2) {
+          log(`Cmd "${cmd}" no-resp err: ${err2.message}`);
         }
-      } catch (err2) {
-        log(`writeValueWithoutResponse failed for "${cmd}": ${err2.message}`);
+        return false;
       }
     }
 
     async function startBle() {
       stopStreams(false);
-      state.seenTags.clear();
+      state.seenSignatures.clear();
+      state.charCounts = {};
+      state.latestFrameInfo = "waiting for packets...";
 
       if (!navigator.bluetooth) {
         setStatus("err", "Web Bluetooth unavailable — use Bluefy on iOS or Chrome/Edge");
@@ -452,7 +448,7 @@
 
       try {
         setStatus("live", "Scanning for Muse...");
-        sourceBadge.textContent = "Mode: Web Bluetooth (Direct GATT)";
+        sourceBadge.textContent = "Mode: Web Bluetooth (fw 3.1.29 probe)";
 
         const device = await navigator.bluetooth.requestDevice({
           filters: [{ namePrefix: "Muse" }],
@@ -478,7 +474,6 @@
         log(`Connected GATT (${chars.length} chars): ${chars.map(c => c.uuid.slice(0, 8)).join(", ")}`);
 
         const ctrlChar = chars.find(c => c.uuid.toLowerCase() === CONTROL_CHAR_UUID) || null;
-        log(`Control char 273e0001 found: ${Boolean(ctrlChar)}`);
 
         for (const c of chars) {
           if (c.properties && c.properties.notify) {
@@ -493,13 +488,17 @@
           }
         }
 
+        state.rateTimer = setInterval(() => {
+          state.pktRate = state.packetCount - state.lastRateCount;
+          state.lastRateCount = state.packetCount;
+          updateInspector();
+        }, 1000);
+
         if (ctrlChar) {
           for (const cmd of ["v4", "s", "h", "p1034", "dc001", "dc001", "L1"]) {
             await sendCmd(ctrlChar, cmd);
-            await new Promise(r => setTimeout(r, 120));
+            await new Promise(r => setTimeout(r, 150));
           }
-        } else {
-          log("No control characteristic 273e0001 found on primary service.");
         }
 
         setStatus("live", `Streaming: ${device.name || "Muse S Athena"}`);
@@ -557,6 +556,10 @@
       if (state.mockTimer) {
         clearInterval(state.mockTimer);
         state.mockTimer = null;
+      }
+      if (state.rateTimer) {
+        clearInterval(state.rateTimer);
+        state.rateTimer = null;
       }
       for (const ch of state.activeChars) {
         try {
@@ -637,7 +640,7 @@
         valEl.textContent = `${latestVal.toFixed(decimals)} ${ch.unit}`;
       }
 
-      pktStats.textContent = `· Ticks: ${state.packetCount}`;
+      pktStats.textContent = `· Ticks: ${state.packetCount} · ${state.pktRate} pkt/s`;
       requestAnimationFrame(renderLoop);
     }
 
